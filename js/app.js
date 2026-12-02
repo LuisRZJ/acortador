@@ -4,7 +4,7 @@ import { renderManagementView } from './components/managementView.js';
 import { renderAnalyticsView } from './components/analyticsView.js';
 import { renderCampaignsView } from './components/campaignsView.js';
 import { renderSettingsView, syncWithCloud } from './components/settingsView.js';
-import { parseMarkdown } from './utils/markdown.js';
+import { parseMarkdown, escapeHTML, isValidHttpUrl } from './utils/markdown.js';
 
 // Enlaces críticos blindados con destino garantizado
 const CRITICAL_BLINDED_LINKS = {
@@ -54,11 +54,57 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e)
 
 // Guardia de Autenticación de Administrador (Estrategia estricta de bloqueo)
 let isAuthModalOpen = false;
+let currentViewCleanup = null;
 
-function ensureAdminAuthenticated() {
-  const password = localStorage.getItem('cloud_backup_password');
-  if (password) {
-    return Promise.resolve(password);
+function runViewCleanup() {
+  if (typeof currentViewCleanup === 'function') {
+    try {
+      currentViewCleanup();
+    } catch (e) {
+      console.warn('Error al limpiar vista previa:', e);
+    }
+    currentViewCleanup = null;
+  }
+}
+
+async function ensureAdminAuthenticated() {
+  const legacyPassword = localStorage.getItem('cloud_backup_password');
+  if (legacyPassword) {
+    localStorage.removeItem('cloud_backup_password');
+    sessionStorage.removeItem('cloud_backup_password');
+  }
+
+  try {
+    const authRes = await fetch('/api/auth', {
+      method: 'GET',
+      credentials: 'same-origin'
+    });
+    if (authRes.ok) {
+      const authData = await authRes.json();
+      if (authData && authData.authenticated) {
+        return true;
+      }
+    }
+  } catch (e) {
+    console.warn('No se pudo verificar la sesión actual:', e);
+  }
+
+  // Migración transparente única si había contraseña heredada en localStorage
+  if (legacyPassword) {
+    try {
+      const migrateRes = await fetch('/api/auth', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: legacyPassword })
+      });
+      if (migrateRes.ok) {
+        syncWithCloud(true).catch(err => console.warn('Sync inicial diferido:', err));
+        return true;
+      }
+    } catch (e) {
+      console.warn('No se pudo migrar la sesión heredada:', e);
+    }
   }
 
   if (isAuthModalOpen) {
@@ -121,27 +167,34 @@ function ensureAdminAuthenticated() {
       submitBtn.innerHTML = `<span class="md-spinner" style="width: 18px; height: 18px; border-width: 2px;"></span> Validando...`;
       field.classList.remove('error');
 
+      const errorEl = overlay.querySelector('#admin-auth-error');
+      if (errorEl) errorEl.textContent = 'Contraseña incorrecta. Inténtalo de nuevo.';
+
       try {
-        const res = await fetch('/api/backup', {
-          method: 'GET',
-          headers: { 'x-backup-password': enteredPass }
+        const res = await fetch('/api/auth', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: enteredPass })
         });
 
         if (!res.ok) {
-          throw new Error('Contraseña incorrecta');
+          let errBody = null;
+          try { errBody = await res.json(); } catch (_) {}
+          throw new Error(errBody?.error || 'Contraseña incorrecta. Inténtalo de nuevo.');
         }
 
-        // Guardar permanentemente en el dispositivo
-        localStorage.setItem('cloud_backup_password', enteredPass);
-        
-        // Sincronización inicial silenciosa
-        syncWithCloud(enteredPass, true).catch(err => console.warn('Sync inicial diferido:', err));
+        // Sincronización inicial silenciosa usando la cookie HttpOnly recién emitida
+        syncWithCloud(true).catch(err => console.warn('Sync inicial diferido:', err));
 
         isAuthModalOpen = false;
         overlay.remove();
-        resolve(enteredPass);
+        resolve(true);
 
       } catch (err) {
+        if (errorEl && err?.message) {
+          errorEl.textContent = err.message;
+        }
         field.classList.add('error');
         submitBtn.disabled = false;
         submitBtn.innerHTML = originalText;
@@ -154,6 +207,7 @@ function ensureAdminAuthenticated() {
 
 // Enrutador de la Aplicación SPA
 async function router() {
+  runViewCleanup();
   const path = window.location.pathname;
 
   // 1. Manejo de redirecciones de enlaces cortos
@@ -279,6 +333,15 @@ async function router() {
       }
 
       if (link) {
+        if (!isValidHttpUrl(link.original_url)) {
+          addLog('SECURITY', 'ERROR', {
+            message: 'La URL de destino posee un esquema no permitido o inválido.',
+            original_url: link.original_url
+          });
+          render404View(code, diagnosticLogs);
+          return;
+        }
+
         // Recuperar configuraciones globales
         const globalMsg = localStorage.getItem('global_redirect_msg') || 'Redirigiendo a tu destino...';
         const globalDelay = parseInt(localStorage.getItem('global_redirect_delay')) || 0;
@@ -453,12 +516,12 @@ async function router() {
   document.body.classList.remove('redirect-mode');
   initTheme(); // Restaurar el tema del usuario administrador
 
-  // Estrategia estricta: No permitir uso de la plataforma si no se detecta la contraseña
-  const adminPassword = await ensureAdminAuthenticated();
+  // Estrategia estricta: No permitir uso de la plataforma sin sesión autenticada
+  const isAuthenticated = await ensureAdminAuthenticated();
 
   // Si se ingresa a analíticas, sincronizar en segundo plano para traer las visitas más recientes de la nube
-  if (path === '/analiticas' && adminPassword) {
-    syncWithCloud(adminPassword, true)
+  if (path === '/analiticas' && isAuthenticated) {
+    syncWithCloud(true)
       .then(() => {
         window.dispatchEvent(new CustomEvent('cloud-analytics-synced'));
       })
@@ -468,15 +531,15 @@ async function router() {
   updateNavUI(path);
 
   if (path === '/' || path === '/index.html') {
-    renderGenerationView(appView);
+    currentViewCleanup = renderGenerationView(appView);
   } else if (path === '/gestion') {
-    renderManagementView(appView, navigateTo);
+    currentViewCleanup = renderManagementView(appView, navigateTo);
   } else if (path === '/analiticas') {
-    renderAnalyticsView(appView);
+    currentViewCleanup = renderAnalyticsView(appView);
   } else if (path === '/campanas') {
-    renderCampaignsView(appView, navigateTo);
+    currentViewCleanup = renderCampaignsView(appView, navigateTo);
   } else if (path === '/ajustes') {
-    renderSettingsView(appView);
+    currentViewCleanup = renderSettingsView(appView);
   } else {
     render404View();
   }
@@ -625,19 +688,6 @@ function formatDiagnosticReport(logs) {
   }).join('\n\n');
 }
 
-// Escapar caracteres HTML para evitar XSS en la vista 404
-function escapeHTML(str) {
-  return str.replace(/[&<>'"]/g, 
-    tag => ({
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      "'": '&#39;',
-      '"': '&quot;'
-    }[tag] || tag)
-  );
-}
-
 // Recopila datos de visitas del usuario
 async function collectVisitData() {
   const { browser, os } = parseUserAgent();
@@ -704,6 +754,23 @@ function parseUserAgent() {
   return { browser, os };
 }
 
+function maskClientIp(ip) {
+  if (!ip || typeof ip !== 'string') return 'Desconocida';
+  const clean = ip.trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) {
+    const parts = clean.split('.');
+    return `${parts[0]}.${parts[1]}.${parts[2]}.0`;
+  }
+  if (clean.includes(':')) {
+    const blocks = clean.split(':').filter(Boolean);
+    if (blocks.length >= 3) {
+      return `${blocks[0]}:${blocks[1]}:${blocks[2]}::`;
+    }
+    return '::';
+  }
+  return 'Desconocida';
+}
+
 // Obtiene IP y localización aproximada con Promise.race para asegurar velocidad
 async function getIPAndLocation() {
   const controller = new AbortController();
@@ -715,7 +782,7 @@ async function getIPAndLocation() {
       return res.json();
     })
     .then(data => ({
-      ip: data.ipAddress || 'Desconocida',
+      ip: maskClientIp(data.ipAddress),
       country: data.countryName || 'Desconocido',
       city: data.cityName || 'Desconocido'
     }));

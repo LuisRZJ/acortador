@@ -6,6 +6,14 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = process.env.PORT || 3000;
+const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MB
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
+};
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -22,6 +30,10 @@ const MIME_TYPES = {
 };
 
 const server = http.createServer(async (req, res) => {
+  for (const [header, value] of Object.entries(SECURITY_HEADERS)) {
+    res.setHeader(header, value);
+  }
+
   // Emulación de helpers de entorno serverless (Vercel)
   res.status = (code) => {
     res.statusCode = code;
@@ -36,15 +48,29 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost:' + PORT}`);
   const pathname = decodeURIComponent(parsedUrl.pathname);
 
-  // Manejo de endpoints API locales (/api/backup, /api/redirect)
+  // Manejo de endpoints API locales (/api/auth, /api/backup, /api/redirect)
   if (pathname.startsWith('/api/')) {
     req.query = Object.fromEntries(parsedUrl.searchParams.entries());
 
-    if (req.method === 'POST') {
-      let body = '';
+    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
+      const chunks = [];
+      let totalBytes = 0;
+      let tooLarge = false;
+
       for await (const chunk of req) {
-        body += chunk;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_BODY_BYTES) {
+          tooLarge = true;
+          break;
+        }
+        chunks.push(chunk);
       }
+
+      if (tooLarge) {
+        return res.status(413).json({ error: 'El tamaño de la petición supera el límite permitido.' });
+      }
+
+      const body = Buffer.concat(chunks).toString('utf-8');
       try {
         req.body = body ? JSON.parse(body) : {};
       } catch (e) {
@@ -53,6 +79,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
+      if (pathname === '/api/auth') {
+        const authModule = await import('./api/auth.js?t=' + Date.now());
+        return await authModule.default(req, res);
+      }
       if (pathname === '/api/backup') {
         const backupModule = await import('./api/backup.js?t=' + Date.now());
         return await backupModule.default(req, res);
@@ -64,12 +94,20 @@ const server = http.createServer(async (req, res) => {
       return res.status(404).json({ error: 'Endpoint API no encontrado.' });
     } catch (err) {
       console.error('Error al ejecutar API local:', err);
-      return res.status(500).json({ error: err.message || 'Error interno en la API local' });
+      return res.status(500).json({ error: 'Error interno en la API local.' });
     }
   }
 
-  // Manejo de archivos estáticos y SPA Fallback
-  let filePath = path.join(__dirname, pathname === '/' ? 'index.html' : pathname);
+  // Manejo de archivos estáticos y SPA Fallback con protección contra path traversal
+  const requestedRelative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const resolvedRoot = path.resolve(__dirname);
+  const filePath = path.resolve(resolvedRoot, requestedRelative);
+
+  if (filePath !== resolvedRoot && !filePath.startsWith(resolvedRoot + path.sep)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Acceso denegado');
+    return;
+  }
 
   fs.stat(filePath, (err, stats) => {
     if (!err && stats.isFile()) {

@@ -1,5 +1,5 @@
-import { setupMarkdownToolbar, escapeHTML } from '../utils/markdown.js';
-import { getAllLinks, saveLink, clearAllLinks, getAllCampaigns, clearAllCampaigns, saveCampaign, applyMergedData } from '../db.js';
+import { setupMarkdownToolbar, escapeHTML, isValidHttpUrl } from '../utils/markdown.js';
+import { getAllLinks, saveLink, clearAllLinks, getAllCampaigns, clearAllCampaigns, saveCampaign, applyMergedData, getDeletedLinks, getDeletedCampaigns } from '../db.js';
 
 export function renderSettingsView(container) {
   // Cargar valores de localStorage o usar predeterminados
@@ -209,22 +209,20 @@ export function renderSettingsView(container) {
           Mantiene tus enlaces, visitas y campañas sincronizados automáticamente entre todos tus dispositivos y disponibles para visitantes externos mediante un repositorio privado de GitHub.
         </p>
 
-        <!-- Formulario de Seguridad de Backup -->
+        <!-- Estado de Sesión Segura y Sincronización -->
         <div style="display: flex; flex-direction: column; gap: 16px;">
           <!-- Badge de Estado Permanente (No descartable) -->
           <div id="cloud-sync-status-badge" style="font-size: 13px; font-weight: 500; display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 8px; background-color: var(--md-sys-color-surface-variant); transition: all 0.3s;"></div>
 
-          <div class="outlined-text-field" style="margin: 0;" id="backup-password-field">
-            <input type="password" id="cloud-backup-password" placeholder=" " required style="width: 100%; height: 56px; padding: 16px; border: 1px solid var(--md-sys-color-outline); border-radius: 8px; background: transparent; color: var(--md-sys-color-on-surface); font-family: var(--font-primary); font-size: 16px; outline: none;">
-            <label for="cloud-backup-password">Contraseña de seguridad</label>
-            <div class="field-error-msg" id="backup-password-error-msg" style="margin-top: 4px;">Ingresa la contraseña para sincronizar.</div>
-          </div>
-
-          <!-- Botón de Sincronización Unificada -->
-          <div style="display: flex; justify-content: flex-start; margin-top: 0;">
+          <!-- Acciones de Sincronización y Sesión -->
+          <div style="display: flex; justify-content: flex-start; flex-wrap: wrap; gap: 12px; margin-top: 0;">
             <button class="md-btn md-btn-primary" id="btn-sync-now" type="button" style="height: 48px; padding: 0 24px; font-weight: 500; display: inline-flex; align-items: center; gap: 8px;">
               <span class="material-symbols-outlined" id="sync-btn-icon" style="font-size: 20px;">sync</span>
               <span id="sync-btn-label">Sincronizar ahora</span>
+            </button>
+            <button class="md-btn md-btn-outlined" id="btn-logout-session" type="button" style="height: 48px; padding: 0 20px; font-weight: 500; display: inline-flex; align-items: center; gap: 8px;">
+              <span class="material-symbols-outlined" style="font-size: 20px;">logout</span>
+              <span>Cerrar sesión</span>
             </button>
           </div>
         </div>
@@ -304,15 +302,12 @@ export function renderSettingsView(container) {
     localStorage.setItem('global_redirect_type', typeSelect.value);
 
     // Sincronizar automáticamente los nuevos ajustes globales con la nube
-    const cloudPass = localStorage.getItem('cloud_backup_password');
-    if (cloudPass) {
-      syncWithCloud(cloudPass, true)
-        .then(() => {
-          updateStorageStats();
-          updateSyncBadge('synced');
-        })
-        .catch(err => console.warn('Sync de ajustes en segundo plano diferido:', err));
-    }
+    syncWithCloud(true)
+      .then(() => {
+        updateStorageStats();
+        updateSyncBadge('synced');
+      })
+      .catch(err => console.warn('Sync de ajustes en segundo plano diferido:', err));
 
     // Feedback visual premium
     saveBtn.disabled = true;
@@ -503,23 +498,27 @@ export function renderSettingsView(container) {
         let importedCampaignsCount = 0;
         for (const camp of campaignsArray) {
           if (camp && typeof camp === 'object' && camp.id && camp.name) {
+            const campCreatedAt = Number(camp.created_at) || Date.now();
             await saveCampaign({
               id: String(camp.id),
               name: String(camp.name),
-              created_at: Number(camp.created_at) || Date.now()
+              created_at: campCreatedAt,
+              updated_at: Number(camp.updated_at) || campCreatedAt
             });
             importedCampaignsCount++;
           }
         }
 
-        // 2. Importar Enlaces
+        // 2. Importar Enlaces (filtrando URLs inseguras o sin esquema http/https)
         let importedLinksCount = 0;
         for (const item of linksArray) {
-          if (item && typeof item === 'object' && item.code && item.original_url) {
+          if (item && typeof item === 'object' && item.code && item.original_url && isValidHttpUrl(String(item.original_url))) {
+            const linkCreatedAt = Number(item.created_at) || Date.now();
             const cleanedItem = {
               code: String(item.code),
-              original_url: String(item.original_url),
-              created_at: Number(item.created_at) || Date.now(),
+              original_url: String(item.original_url).trim(),
+              created_at: linkCreatedAt,
+              updated_at: Number(item.updated_at) || linkCreatedAt,
               clicks: Number(item.clicks) || 0,
               visits: Array.isArray(item.visits) ? item.visits : [],
               campaigns: Array.isArray(item.campaigns) ? item.campaigns.map(String) : [],
@@ -542,7 +541,7 @@ export function renderSettingsView(container) {
         // Transmitir refresco en caliente a las grillas
         try {
           const ch = new BroadcastChannel('goo_short_realtime');
-          ch.postMessage({ type: 'LINK_CREATED', link: {} });
+          ch.postMessage({ type: 'DATA_IMPORTED' });
           ch.close();
         } catch(err){}
 
@@ -580,7 +579,7 @@ export function renderSettingsView(container) {
           ¿Restablecer sistema?
         </h3>
         <div class="md-dialog-content" style="color: var(--md-sys-color-on-surface-variant); font-size: 14px; line-height: 1.5; margin-bottom: 24px;">
-          Esta acción eliminará de forma permanente **todos tus enlaces acortados** y sus estadísticas de tráfico de la base de datos local IndexedDB, así como tus configuraciones globales de Ajustes.
+          Esta acción eliminará de forma permanente <strong>todos tus enlaces acortados</strong> y sus estadísticas de tráfico de la base de datos local IndexedDB, así como tus configuraciones globales de Ajustes.
           <br><br>
           <strong>¡Esta acción es irreversible!</strong> Te sugerimos exportar una copia de seguridad antes de proceder.
         </div>
@@ -632,23 +631,22 @@ export function renderSettingsView(container) {
   });
 
   // --- LÓGICA DE SINCRONIZACIÓN INTELIGENTE EN LA NUBE (GITHUB) ---
-  const backupPassInput = container.querySelector('#cloud-backup-password');
   const btnSyncNow = container.querySelector('#btn-sync-now');
+  const btnLogoutSession = container.querySelector('#btn-logout-session');
   const syncBtnIcon = container.querySelector('#sync-btn-icon');
   const syncBtnLabel = container.querySelector('#sync-btn-label');
-  const backupPasswordErrorMsg = container.querySelector('#backup-password-error-msg');
-  const backupPasswordField = container.querySelector('#backup-password-field');
   const badge = container.querySelector('#cloud-sync-status-badge');
+
+  let sessionActive = true;
 
   function updateSyncBadge(status = null, message = null) {
     if (!badge) return;
-    const password = backupPassInput.value.trim() || localStorage.getItem('cloud_backup_password') || '';
     const lastSync = localStorage.getItem('cloud_sync_last_time');
 
     if (status === 'syncing') {
       badge.innerHTML = `
         <span class="md-spinner" style="width: 16px; height: 16px; border-width: 2px;"></span>
-        <span style="color: var(--md-sys-color-primary); font-size: 13px;">${message || 'Sincronizando con GitHub...'}</span>
+        <span style="color: var(--md-sys-color-primary); font-size: 13px;">${escapeHTML(message || 'Sincronizando con GitHub...')}</span>
       `;
       return;
     }
@@ -656,75 +654,32 @@ export function renderSettingsView(container) {
     if (status === 'error') {
       badge.innerHTML = `
         <span class="material-symbols-outlined" style="font-size: 18px; color: var(--md-sys-color-error);">cloud_off</span>
-        <span style="color: var(--md-sys-color-error); font-size: 13px;">${message || 'Error al conectar con la nube'}</span>
+        <span style="color: var(--md-sys-color-error); font-size: 13px;">${escapeHTML(message || 'Error al conectar con la nube')}</span>
       `;
       return;
     }
 
-    if (!password) {
+    if (!sessionActive) {
       badge.innerHTML = `
         <span class="material-symbols-outlined" style="font-size: 18px; color: var(--md-sys-color-outline);">lock</span>
-        <span style="color: var(--md-sys-color-on-surface-variant); font-size: 13px;">Ingresa tu contraseña para conectar con GitHub</span>
+        <span style="color: var(--md-sys-color-on-surface-variant); font-size: 13px;">Sesión no iniciada o expirada. Recarga para autenticarte.</span>
       `;
       return;
     }
 
     const timeFormatted = lastSync 
       ? new Date(parseInt(lastSync)).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) 
-      : 'recientemente';
+      : 'sesión activa';
 
     badge.innerHTML = `
       <span class="material-symbols-outlined" style="font-size: 18px; color: var(--md-sys-color-success);">cloud_done</span>
-      <span style="color: var(--md-sys-color-success); font-size: 13px;">Sincronizado y al día con la nube (${timeFormatted})</span>
+      <span style="color: var(--md-sys-color-success); font-size: 13px;">Conectado con sesión segura (${escapeHTML(timeFormatted)})</span>
     `;
-  }
-
-  // Pre-cargar contraseña guardada en localStorage
-  if (backupPassInput) {
-    const savedPassword = localStorage.getItem('cloud_backup_password') || '';
-    backupPassInput.value = savedPassword;
-
-    backupPassInput.addEventListener('focus', () => {
-      backupPassInput.nextElementSibling.style.color = 'var(--md-sys-color-primary)';
-      backupPassInput.style.borderColor = 'var(--md-sys-color-primary)';
-      backupPassInput.style.borderWidth = '2px';
-    });
-
-    backupPassInput.addEventListener('blur', () => {
-      backupPassInput.nextElementSibling.style.color = 'var(--md-sys-color-on-surface-variant)';
-      backupPassInput.style.borderColor = 'var(--md-sys-color-outline)';
-      backupPassInput.style.borderWidth = '1px';
-    });
-
-    backupPassInput.addEventListener('input', () => {
-      backupPasswordField.classList.remove('error');
-      backupPasswordErrorMsg.style.display = 'none';
-      const val = backupPassInput.value.trim();
-      if (val) {
-        localStorage.setItem('cloud_backup_password', val);
-      }
-      updateSyncBadge();
-    });
-
-    backupPassInput.addEventListener('keypress', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        btnSyncNow.click();
-      }
-    });
   }
 
   // Ejecución de la Sincronización Manual
   if (btnSyncNow) {
     btnSyncNow.addEventListener('click', async () => {
-      const password = backupPassInput.value.trim() || localStorage.getItem('cloud_backup_password');
-      if (!password) {
-        backupPasswordField.classList.add('error');
-        backupPasswordErrorMsg.textContent = 'Por favor, ingresa tu contraseña de seguridad.';
-        backupPasswordErrorMsg.style.display = 'block';
-        return;
-      }
-
       btnSyncNow.disabled = true;
       syncBtnIcon.textContent = 'sync';
       syncBtnIcon.classList.add('rotate-anim');
@@ -732,11 +687,15 @@ export function renderSettingsView(container) {
       updateSyncBadge('syncing');
 
       try {
-        const result = await syncWithCloud(password);
+        await syncWithCloud();
+        sessionActive = true;
         showStatusToast('¡Base de datos sincronizada y fusionada!', 'success');
         updateSyncBadge('synced');
         updateStorageStats();
       } catch (err) {
+        if (err.code === 'UNAUTHORIZED') {
+          sessionActive = false;
+        }
         showStatusToast(err.message, 'error');
         updateSyncBadge('error', err.message);
       } finally {
@@ -748,15 +707,31 @@ export function renderSettingsView(container) {
     });
   }
 
-  // Comprobación inicial de estado del badge
-  updateSyncBadge();
+  // Cierre de sesión seguro (expira cookie HttpOnly)
+  if (btnLogoutSession) {
+    btnLogoutSession.addEventListener('click', async () => {
+      btnLogoutSession.disabled = true;
+      try {
+        await fetch('/api/auth', { method: 'DELETE', credentials: 'same-origin' });
+      } catch (e) {
+        console.warn('Error al cerrar sesión en servidor:', e);
+      }
+      localStorage.removeItem('cloud_backup_password');
+      sessionStorage.removeItem('cloud_backup_password');
+      window.location.href = '/';
+    });
+  }
+
+  // Comprobación inicial de estado de sesión
+  checkCloudSync().then((statusObj) => {
+    sessionActive = statusObj.status === 'authenticated';
+    updateSyncBadge();
+  });
 }
 
 // --- FUNCIÓN CENTRALIZADA DE SINCRONIZACIÓN Y FUSIÓN (SMART MERGE) ---
-export async function syncWithCloud(password, silent = false) {
-  if (!password) {
-    throw new Error('Falta la contraseña de seguridad.');
-  }
+export async function syncWithCloud(silent = false) {
+  const isSilent = typeof silent === 'boolean' ? silent : false;
 
   try {
     const links = await getAllLinks();
@@ -771,14 +746,16 @@ export async function syncWithCloud(password, silent = false) {
       links,
       campaigns,
       settings,
+      deletedLinks: getDeletedLinks(),
+      deletedCampaigns: getDeletedCampaigns(),
       timestamp: Date.now()
     };
 
     const response = await fetch('/api/backup', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: {
-        'Content-Type': 'application/json',
-        'x-backup-password': password
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify(backupPayload)
     });
@@ -789,7 +766,9 @@ export async function syncWithCloud(password, silent = false) {
       if (response.status === 401) {
         localStorage.removeItem('cloud_backup_password');
         sessionStorage.removeItem('cloud_backup_password');
-        throw new Error('Contraseña de seguridad incorrecta.');
+        const authErr = new Error('Sesión expirada o no autorizada. Vuelve a iniciar sesión.');
+        authErr.code = 'UNAUTHORIZED';
+        throw authErr;
       }
       throw new Error(result.error || 'Ocurrió un error al sincronizar con GitHub.');
     }
@@ -799,8 +778,6 @@ export async function syncWithCloud(password, silent = false) {
       await applyMergedData(result.data);
     }
 
-    // Persistir credencial y marca de tiempo
-    localStorage.setItem('cloud_backup_password', password);
     localStorage.setItem('cloud_sync_last_time', Date.now().toString());
 
     // Notificar al resto de pestañas abiertas para que recarguen sus datos en caliente
@@ -815,27 +792,25 @@ export async function syncWithCloud(password, silent = false) {
     return { status: 'synced', data: result.data };
 
   } catch (err) {
-    if (!silent) {
+    if (!isSilent) {
       console.error('Error en syncWithCloud:', err);
     }
     throw err;
   }
 }
 
-// Función compatible para comprobación rápida de validez de credenciales
-export async function checkCloudSync(password) {
-  if (!password) return { status: 'no_password' };
+// Función compatible para comprobación rápida del estado de sesión
+export async function checkCloudSync() {
   try {
-    const res = await fetch('/api/backup', {
+    const res = await fetch('/api/auth', {
       method: 'GET',
-      headers: { 'x-backup-password': password }
+      credentials: 'same-origin'
     });
     if (!res.ok) {
-      if (res.status === 401) return { status: 'unauthorized' };
-      if (res.status === 404) return { status: 'no_cloud_backup' };
       return { status: 'error' };
     }
-    return { status: 'synced' };
+    const data = await res.json();
+    return { status: data && data.authenticated ? 'authenticated' : 'unauthorized' };
   } catch (err) {
     return { status: 'error', error: err.message };
   }
@@ -861,10 +836,16 @@ export function showStatusToast(message, type = 'success') {
   toast.style.animation = 'slideUp 300ms var(--md-transition-timing)';
   
   const icon = type === 'success' ? 'check_circle' : 'error';
-  toast.innerHTML = `
-    <span class="material-symbols-outlined" style="font-size: 20px;">${icon}</span>
-    <span>${message}</span>
-  `;
+  const iconEl = document.createElement('span');
+  iconEl.className = 'material-symbols-outlined';
+  iconEl.style.fontSize = '20px';
+  iconEl.textContent = icon;
+
+  const textEl = document.createElement('span');
+  textEl.textContent = message;
+
+  toast.appendChild(iconEl);
+  toast.appendChild(textEl);
   
   document.body.appendChild(toast);
   

@@ -1,5 +1,5 @@
 import { getAllLinks, deleteLink, saveLink, getAllCampaigns } from '../db.js';
-import { setupMarkdownToolbar, escapeHTML } from '../utils/markdown.js';
+import { setupMarkdownToolbar, escapeHTML, isValidHttpUrl } from '../utils/markdown.js';
 import { syncWithCloud } from './settingsView.js';
 
 export function renderManagementView(container, navigateTo) {
@@ -36,7 +36,7 @@ export function renderManagementView(container, navigateTo) {
   const realtimeChannel = new BroadcastChannel('goo_short_realtime');
   
   realtimeChannel.onmessage = (event) => {
-    const { type, code, visitData, link } = event.data;
+    const { type, code, visitData, link } = event.data || {};
 
     // 1. Registro de una nueva visita (clic) en caliente
     if (type === 'VISIT_ADDED') {
@@ -47,7 +47,7 @@ export function renderManagementView(container, navigateTo) {
         localLink.visits.push(visitData);
 
         // Actualizar tarjeta en la grilla sin re-renderizar todo
-        const card = linksGrid.querySelector(`.link-card[data-code="${code}"]`);
+        const card = linksGrid.querySelector(`.link-card[data-code="${CSS.escape(code)}"]`);
         if (card) {
           const clicksEl = card.querySelector('.link-clicks-count');
           if (clicksEl) clicksEl.textContent = localLink.clicks;
@@ -67,15 +67,25 @@ export function renderManagementView(container, navigateTo) {
 
     // 2. Nuevo enlace creado desde otra pestaña
     if (type === 'LINK_CREATED') {
-      // Verificar si ya existe en nuestra lista para evitar duplicados
-      if (!allLinks.some(l => l.code === link.code)) {
+      if (link && link.code && !allLinks.some(l => l.code === link.code)) {
         allLinks.unshift(link);
         filterAndRenderLinks(searchInput.value.trim());
       }
     }
 
-    // 3. Enlace eliminado desde otra pestaña
+    // 3. Enlace eliminado desde otra pestaña (o reseteo total)
     if (type === 'LINK_DELETED') {
+      if (code === '*') {
+        if (activeAnalyticsCode) {
+          const modal = document.querySelector('.md-dialog-overlay');
+          if (modal) document.body.removeChild(modal);
+          activeAnalyticsCode = null;
+          updateActiveAnalyticsUI = null;
+        }
+        loadAndRenderLinks();
+        return;
+      }
+
       allLinks = allLinks.filter(l => l.code !== code);
       filterAndRenderLinks(searchInput.value.trim());
 
@@ -90,11 +100,17 @@ export function renderManagementView(container, navigateTo) {
 
     // 4. Enlace modificado (edición de destino) desde otra pestaña
     if (type === 'LINK_UPDATED') {
+      if (!link || !link.code) return;
       const index = allLinks.findIndex(l => l.code === link.code);
       if (index !== -1) {
         allLinks[index] = link;
         filterAndRenderLinks(searchInput.value.trim());
       }
+    }
+
+    // 5. Cambios globales de campañas, importación o sincronización
+    if (type === 'CAMPAIGNS_UPDATED' || type === 'DATA_IMPORTED' || type === 'DATABASE_SYNCED') {
+      loadAndRenderLinks();
     }
   };
 
@@ -134,7 +150,7 @@ export function renderManagementView(container, navigateTo) {
         linksGrid.innerHTML = `
           <div class="empty-state">
             <span class="material-symbols-outlined empty-state-icon">search_off</span>
-            <p>No se encontraron enlaces que coincidan con "${query}"</p>
+            <p>No se encontraron enlaces que coincidan con "${escapeHTML(query)}"</p>
           </div>
         `;
       } else {
@@ -181,7 +197,7 @@ export function renderManagementView(container, navigateTo) {
       card.innerHTML = `
         <div class="link-card-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 16px;">
           <div class="link-card-titles" style="flex: 1; min-width: 0;">
-            <a href="${shortUrl}" target="_blank" class="link-short-url" title="Abrir enlace acortado">/${link.code}</a>
+            <a href="${escapeHTML(shortUrl)}" target="_blank" class="link-short-url" title="Abrir enlace acortado">/${escapeHTML(link.code)}</a>
             <div class="link-long-url" title="${escapeHTML(link.original_url)}">${escapeHTML(link.original_url)}</div>
             <div class="campaign-chips-container">${chipsHTML}</div>
           </div>
@@ -260,7 +276,7 @@ export function renderManagementView(container, navigateTo) {
       <div class="md-dialog">
         <h3 class="md-dialog-title">¿Eliminar enlace corto?</h3>
         <div class="md-dialog-content">
-          Se eliminará de forma permanente el enlace corto <strong>/${code}</strong> de tu almacenamiento local IndexedDB. 
+          Se eliminará de forma permanente el enlace corto <strong>/${escapeHTML(code)}</strong> de tu almacenamiento local IndexedDB. 
           Los redireccionamientos para este código dejarán de funcionar.
         </div>
         <div class="md-dialog-actions">
@@ -284,6 +300,9 @@ export function renderManagementView(container, navigateTo) {
       try {
         await deleteLink(code);
         
+        // Sincronizar eliminación con la nube en segundo plano
+        syncWithCloud(true).catch(err => console.warn('Sync de eliminación en segundo plano diferido:', err));
+
         // Transmitir eliminación en tiempo real
         try {
           const ch = new BroadcastChannel('goo_short_realtime');
@@ -307,7 +326,7 @@ export function renderManagementView(container, navigateTo) {
       <div class="md-dialog">
         <h3 class="md-dialog-title">Editar enlace de destino</h3>
         <div class="md-dialog-content" style="max-height: 70vh; overflow-y: auto; padding-right: 4px;">
-          Modifica el enlace largo de redirección para el código corto <strong>/${link.code}</strong>:
+          Modifica el enlace largo de redirección para el código corto <strong>/${escapeHTML(link.code)}</strong>:
           
           <div class="outlined-text-field" id="edit-field-container" style="margin-top: 20px; margin-bottom: 20px;">
             <input type="url" id="edit-long-url" value="${escapeHTML(link.original_url)}" placeholder=" " required autocomplete="off">
@@ -557,19 +576,15 @@ export function renderManagementView(container, navigateTo) {
       const redirectTypeVal = editRedirectTypeSelect.value;
       let isValid = true;
 
-      // 1. Validar URL
+      // 1. Validar URL (solo http: / https:)
       if (!newUrl) {
         fieldContainer.classList.add('error');
         errorMsg.textContent = 'El enlace de destino no puede estar vacío.';
         isValid = false;
-      } else {
-        try {
-          new URL(newUrl);
-        } catch (err) {
-          fieldContainer.classList.add('error');
-          errorMsg.textContent = 'El formato del enlace no es válido (ej: https://ejemplo.com).';
-          isValid = false;
-        }
+      } else if (!isValidHttpUrl(newUrl)) {
+        fieldContainer.classList.add('error');
+        errorMsg.textContent = 'El formato del enlace no es válido. Debe comenzar con http:// o https://';
+        isValid = false;
       }
 
       // 2. Validar redirección
@@ -586,7 +601,8 @@ export function renderManagementView(container, navigateTo) {
         const updatedLink = {
           ...link,
           original_url: newUrl,
-          campaigns: editSelectedCampaigns
+          campaigns: editSelectedCampaigns,
+          updated_at: Date.now()
         };
 
         if (enableRedirect) {
@@ -602,10 +618,7 @@ export function renderManagementView(container, navigateTo) {
         await saveLink(updatedLink);
 
         // Sincronizar en segundo plano con la nube
-        const cloudPass = localStorage.getItem('cloud_backup_password');
-        if (cloudPass) {
-          syncWithCloud(cloudPass, true).catch(err => console.warn('Sync en segundo plano diferido:', err));
-        }
+        syncWithCloud(true).catch(err => console.warn('Sync en segundo plano diferido:', err));
 
         // Transmitir edición en tiempo real
         try {
@@ -638,7 +651,7 @@ export function renderManagementView(container, navigateTo) {
           </button>
           <div>
             <h3>Estadísticas de tráfico</h3>
-            <span style="font-size: 13px; color: var(--md-sys-color-outline); word-break: break-all;">/${link.code}</span>
+            <span style="font-size: 13px; color: var(--md-sys-color-outline); word-break: break-all;">/${escapeHTML(link.code)}</span>
           </div>
         </div>
 
@@ -789,8 +802,9 @@ export function renderManagementView(container, navigateTo) {
       // 1. KPIs
       const nowMs = Date.now();
       const last24hCount = visits.filter(v => nowMs - v.timestamp < 24 * 60 * 60 * 1000).length;
-      const uniqueIps = new Set(visits.map(v => v.ip).filter(ip => ip !== 'Desconocida'));
-      const uniqueCount = uniqueIps.size + visits.filter(v => v.ip === 'Desconocida').length;
+      const visitorKeys = visits.map(v => v.visitor_hash || v.ip || 'Desconocida');
+      const uniqueVisitors = new Set(visitorKeys.filter(k => k !== 'Desconocida'));
+      const uniqueCount = uniqueVisitors.size + visitorKeys.filter(k => k === 'Desconocida').length;
 
       kpiTotalClicks.textContent = totalClicks;
       kpiLast24h.textContent = last24hCount;
@@ -850,7 +864,15 @@ export function renderManagementView(container, navigateTo) {
       const visits = currentLinkObj.visits || [];
       const query = historySearchQuery.toLowerCase().trim();
 
-      // 1. Filtrar registros por coincidencia
+      // 1. Filtrar registros por coincidencia con normalización de campos opcionales
+      const formatVisitLocation = (v) => {
+        const country = v.country && v.country !== 'Desconocido' ? v.country : '';
+        const city = v.city && v.city !== 'Desconocido' && v.city !== 'Desconocida' ? v.city : '';
+        if (city && country) return `${city}, ${country}`;
+        if (country) return country;
+        return 'Desconocida';
+      };
+
       const filtered = [...visits].reverse().filter(v => {
         const dateStr = new Date(v.timestamp).toLocaleString('es-ES', {
           day: 'numeric',
@@ -859,14 +881,16 @@ export function renderManagementView(container, navigateTo) {
           minute: '2-digit'
         }).toLowerCase();
         
-        const location = `${v.city}, ${v.country}`.toLowerCase();
-        const device = `${v.browser} (${v.os})`.toLowerCase();
+        const ip = (v.ip || 'Desconocida').toLowerCase();
+        const location = formatVisitLocation(v).toLowerCase();
+        const device = `${v.browser || 'Desconocido'} (${v.os || 'Desconocido'})`.toLowerCase();
+        const referrer = (v.referrer || 'Directo').toLowerCase();
 
         return (
-          v.ip.toLowerCase().includes(query) ||
+          ip.includes(query) ||
           location.includes(query) ||
           device.includes(query) ||
-          v.referrer.toLowerCase().includes(query) ||
+          referrer.includes(query) ||
           dateStr.includes(query)
         );
       });
@@ -894,14 +918,16 @@ export function renderManagementView(container, navigateTo) {
           hour: '2-digit',
           minute: '2-digit'
         });
-        const location = v.country !== 'Desconocido' ? `${escapeHTML(v.city)}, ${escapeHTML(v.country)}` : 'Desconocida';
-        const device = `${escapeHTML(v.browser)} (${escapeHTML(v.os)})`;
+        const ip = escapeHTML(v.ip || 'Desconocida');
+        const location = escapeHTML(formatVisitLocation(v));
+        const referrer = escapeHTML(v.referrer || 'Directo');
+        const device = escapeHTML(`${v.browser || 'Desconocido'} (${v.os || 'Desconocido'})`);
         return `
           <tr>
             <td>${dateStr}</td>
-            <td title="${escapeHTML(v.ip)}">${escapeHTML(v.ip)}</td>
+            <td title="${ip}">${ip}</td>
             <td title="${location}">${location}</td>
-            <td title="${escapeHTML(v.referrer)}">${escapeHTML(v.referrer)}</td>
+            <td title="${referrer}">${referrer}</td>
             <td title="${device}">${device}</td>
           </tr>
         `;
@@ -971,5 +997,9 @@ export function renderManagementView(container, navigateTo) {
       .map(([name, value]) => ({ name, value }))
       .sort((a, b) => b.value - a.value);
   }
+
+  return () => {
+    realtimeChannel.close();
+  };
 }
 

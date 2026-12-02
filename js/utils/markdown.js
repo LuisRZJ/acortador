@@ -1,7 +1,7 @@
 // Helper para escapar caracteres de HTML y prevenir XSS
 export function escapeHTML(str) {
-  if (!str) return '';
-  return str.replace(/[&<>'"]/g, 
+  if (str === undefined || str === null) return '';
+  return String(str).replace(/[&<>'"]/g, 
     tag => ({
       '&': '&amp;',
       '<': '&lt;',
@@ -10,6 +10,19 @@ export function escapeHTML(str) {
       '"': '&quot;'
     }[tag] || tag)
   );
+}
+
+// Valida que una cadena sea una URL absoluta segura con protocolo http: o https:
+export function isValidHttpUrl(urlStr) {
+  if (typeof urlStr !== 'string') return false;
+  const trimmed = urlStr.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch (e) {
+    return false;
+  }
 }
 
 // Parsea un subset simplificado de Markdown (negritas, cursivas y enlaces seguros)
@@ -88,9 +101,7 @@ function showLinkPromptModal() {
           url = 'https://' + url;
         }
 
-        try {
-          new URL(url);
-        } catch (e) {
+        if (!isValidHttpUrl(url)) {
           fieldContainer.classList.add('error');
           isValid = false;
         }

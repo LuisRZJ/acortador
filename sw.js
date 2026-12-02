@@ -1,5 +1,5 @@
 // Goo.short - Service Worker para Soporte Offline y Caching (PWA)
-const CACHE_NAME = 'gooshort-cache-v1';
+const CACHE_NAME = 'gooshort-cache-v2';
 
 // Recursos estáticos locales para precachear
 const STATIC_RESOURCES = [
@@ -16,6 +16,7 @@ const STATIC_RESOURCES = [
   '/manifest.json',
   '/icon.svg'
 ];
+const STATIC_RESOURCES_SET = new Set(STATIC_RESOURCES);
 
 // Evento de Instalación: Precacheado de recursos estáticos
 self.addEventListener('install', (event) => {
@@ -64,8 +65,8 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
-        // Si la red responde correctamente y es un recurso del propio origen (frontend local), actualizar la caché
-        if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+        // Si la red responde correctamente y es un recurso estático del propio origen, actualizar la caché
+        if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic' && STATIC_RESOURCES_SET.has(url.pathname)) {
           const responseToCache = networkResponse.clone();
           caches.open(CACHE_NAME).then((cache) => {
             cache.put(event.request, responseToCache);

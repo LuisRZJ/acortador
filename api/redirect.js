@@ -1,5 +1,12 @@
 // Endpoint de redirección pública y fallback en la nube
 // api/redirect.js
+import {
+  anonymizeIp,
+  applyCors,
+  createVisitorHash,
+  getClientIp,
+  getSessionSecret
+} from './_security.js';
 
 const countries = {
   'AR': 'Argentina', 'BO': 'Bolivia', 'BR': 'Brasil', 'CL': 'Chile', 'CO': 'Colombia',
@@ -46,10 +53,18 @@ function parseReferrer(ref) {
 }
 
 export default async function handler(req, res) {
-  // CORS habilitado para visitas de cualquier origen
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Cache-Control', 'no-store');
+
+  // CORS restrictivo al mismo origen o ALLOWED_ORIGIN
+  const corsAllowed = applyCors(req, res, {
+    methods: 'GET, OPTIONS',
+    allowHeaders: 'Content-Type',
+    allowCredentials: false
+  });
+
+  if (!corsAllowed) {
+    return res.status(403).json({ error: 'Origen no autorizado.' });
+  }
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -110,10 +125,11 @@ export default async function handler(req, res) {
         });
       }
       if (getResponse.status === 404) {
-        return res.status(404).json({ error: 'No se encontró el archivo de respaldo en GitHub.' });
+        return res.status(404).json({ error: 'No se encontró la base de datos de enlaces en la nube.' });
       }
       const errText = await getResponse.text();
-      throw new Error(`GitHub API (GET) falló: ${getResponse.status} - ${errText}`);
+      console.error(`GitHub API (GET) falló: ${getResponse.status} - ${errText}`);
+      return res.status(502).json({ error: 'Error al consultar la base de datos en la nube.' });
     }
 
     const currentFileData = await getResponse.json();
@@ -145,8 +161,11 @@ export default async function handler(req, res) {
         link = {
           code: code,
           original_url: CRITICAL_BLINDED_LINKS[code],
-          clicks: 0
+          created_at: Date.now(),
+          clicks: 0,
+          visits: []
         };
+        backupJson.links.push(link);
       } else {
         return res.status(404).json({ error: `El enlace corto /${code} no existe en la base de datos.` });
       }
@@ -158,12 +177,24 @@ export default async function handler(req, res) {
       }
     }
 
-    // 4. Registrar la visita en caliente
-    const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
+    // 4. Registrar la visita en caliente (con anonimización de IP por defecto)
+    const rawIp = getClientIp(req);
+    const shouldAnonymize = process.env.ANONYMIZE_IPS !== 'false';
+    const ip = shouldAnonymize ? anonymizeIp(rawIp) : (rawIp !== 'unknown' ? rawIp : 'Desconocida');
+    const visitor_hash = createVisitorHash(rawIp, getSessionSecret() || 'gooshort-visitor-salt');
     const ua = req.headers['user-agent'] || '';
     const { browser, os } = parseUA(ua);
     const countryCode = req.headers['x-vercel-ip-country'] || 'Desconocido';
     const country = countries[countryCode.toUpperCase()] || countryCode;
+    const rawCity = req.headers['x-vercel-ip-city'] || '';
+    let city = 'Desconocida';
+    if (rawCity) {
+      try {
+        city = decodeURIComponent(rawCity);
+      } catch (e) {
+        city = rawCity;
+      }
+    }
     const referrer = parseReferrer(req.headers['referer']);
 
     const newVisit = {
@@ -171,8 +202,10 @@ export default async function handler(req, res) {
       browser,
       os,
       country,
+      city,
       referrer,
-      ip: ip.split(',')[0].trim()
+      ip,
+      visitor_hash
     };
 
     // Actualizar enlace en el JSON de base de datos
@@ -241,6 +274,6 @@ export default async function handler(req, res) {
       });
     }
     console.error('Error al resolver la redirección en la nube:', error);
-    return res.status(500).json({ error: error.message || 'Error interno al procesar la redirección.' });
+    return res.status(500).json({ error: 'Error interno al procesar la redirección.' });
   }
 }

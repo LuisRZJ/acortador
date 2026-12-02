@@ -1,5 +1,6 @@
 import { getAllCampaigns, saveCampaign, deleteCampaign, getAllLinks } from '../db.js';
 import { escapeHTML } from '../utils/markdown.js';
+import { syncWithCloud, showStatusToast } from './settingsView.js';
 
 export function renderCampaignsView(container, navigateTo) {
   container.innerHTML = `
@@ -57,8 +58,15 @@ export function renderCampaignsView(container, navigateTo) {
   // Suscribirse al canal en tiempo real para recargar datos si cambian externamente
   const realtimeChannel = new BroadcastChannel('goo_short_realtime');
   realtimeChannel.onmessage = (event) => {
-    const { type } = event.data;
-    if (type === 'LINK_UPDATED' || type === 'LINK_CREATED' || type === 'LINK_DELETED') {
+    const { type } = event.data || {};
+    if (
+      type === 'LINK_UPDATED' ||
+      type === 'LINK_CREATED' ||
+      type === 'LINK_DELETED' ||
+      type === 'CAMPAIGNS_UPDATED' ||
+      type === 'DATA_IMPORTED' ||
+      type === 'DATABASE_SYNCED'
+    ) {
       loadDataAndRender();
     }
   };
@@ -193,10 +201,12 @@ export function renderCampaignsView(container, navigateTo) {
 
     fieldContainer.classList.remove('error');
 
+    const now = Date.now();
     const newCampaign = {
-      id: 'camp_' + Date.now().toString(),
+      id: 'camp_' + now.toString(),
       name: name,
-      created_at: Date.now()
+      created_at: now,
+      updated_at: now
     };
 
     try {
@@ -206,9 +216,11 @@ export function renderCampaignsView(container, navigateTo) {
       // Transmitir en tiempo real
       try {
         const ch = new BroadcastChannel('goo_short_realtime');
-        ch.postMessage({ type: 'LINK_CREATED', link: {} }); // Forzar refresco general
+        ch.postMessage({ type: 'CAMPAIGNS_UPDATED' });
         ch.close();
       } catch(err){}
+
+      syncWithCloud(true).catch(err => console.warn('Sync de campaña en segundo plano diferido:', err));
 
       loadDataAndRender();
       showStatusToast('Campaña creada correctamente', 'success');
@@ -236,7 +248,7 @@ export function renderCampaignsView(container, navigateTo) {
         <div class="md-dialog-content" style="color: var(--md-sys-color-on-surface-variant); font-size: 14px; line-height: 1.5; margin-bottom: 20px;">
           La campaña <strong>"${escapeHTML(campaignName)}"</strong> no se puede eliminar porque tiene <strong>${count}</strong> enlace${count > 1 ? 's' : ''} asociado${count > 1 ? 's' : ''}.
           <br><br>
-          Debes editar o eliminar los enlaces correspondientes en la pestaña de **Gestión** para desvincularlos de la campaña antes de poder borrarla.
+          Debes editar o eliminar los enlaces correspondientes en la pestaña de <strong>Gestión</strong> para desvincularlos de la campaña antes de poder borrarla.
         </div>
         <div class="md-dialog-actions" style="display: flex; justify-content: flex-end;">
           <button class="md-btn md-btn-primary" id="btn-close-restriction">Entendido</button>
@@ -293,9 +305,11 @@ export function renderCampaignsView(container, navigateTo) {
         // Transmitir borrado
         try {
           const ch = new BroadcastChannel('goo_short_realtime');
-          ch.postMessage({ type: 'LINK_CREATED', link: {} });
+          ch.postMessage({ type: 'CAMPAIGNS_UPDATED' });
           ch.close();
         } catch(err){}
+
+        syncWithCloud(true).catch(err => console.warn('Sync de borrado de campaña diferido:', err));
 
         loadDataAndRender();
         showStatusToast('Campaña eliminada con éxito', 'success');
@@ -306,37 +320,7 @@ export function renderCampaignsView(container, navigateTo) {
     });
   }
 
-  // Función interna para toasts
-  function showStatusToast(message, type = 'success') {
-    const toast = document.createElement('div');
-    toast.style.position = 'fixed';
-    toast.style.bottom = '24px';
-    toast.style.right = '24px';
-    toast.style.padding = '12px 24px';
-    toast.style.borderRadius = '100px';
-    toast.style.backgroundColor = type === 'success' ? 'var(--md-sys-color-success-container)' : 'var(--md-sys-color-error-container)';
-    toast.style.color = type === 'success' ? 'var(--md-sys-color-success)' : 'var(--md-sys-color-error)';
-    toast.style.boxShadow = 'var(--md-elevation-2)';
-    toast.style.fontSize = '14px';
-    toast.style.fontWeight = '500';
-    toast.style.zIndex = '3000';
-    toast.style.display = 'flex';
-    toast.style.alignItems = 'center';
-    toast.style.gap = '8px';
-    toast.style.animation = 'slideUp 300ms var(--md-transition-timing)';
-    
-    const icon = type === 'success' ? 'check_circle' : 'error';
-    toast.innerHTML = `
-      <span class="material-symbols-outlined" style="font-size: 20px;">${icon}</span>
-      <span>${message}</span>
-    `;
-    
-    document.body.appendChild(toast);
-    
-    setTimeout(() => {
-      toast.style.transition = 'opacity 0.3s';
-      toast.style.opacity = '0';
-      setTimeout(() => document.body.removeChild(toast), 300);
-    }, 3000);
-  }
+  return () => {
+    realtimeChannel.close();
+  };
 }

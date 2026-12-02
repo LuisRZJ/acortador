@@ -1,14 +1,85 @@
+import {
+  applyCors,
+  checkRateLimit,
+  clearAuthFailures,
+  getClientIp,
+  getSessionSecret,
+  recordAuthFailure,
+  verifyPassword,
+  verifySessionCookie,
+  waitMs
+} from './_security.js';
+
+const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+function mergeTombstoneMaps(localMap, cloudMap, now) {
+  const merged = {};
+  const sources = [cloudMap, localMap];
+  for (const src of sources) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+    for (const [id, rawTs] of Object.entries(src)) {
+      const ts = Number(rawTs);
+      if (!id || !Number.isFinite(ts) || ts <= 0) continue;
+      if (now - ts > TOMBSTONE_TTL_MS) continue;
+      if (!merged[id] || ts > merged[id]) {
+        merged[id] = ts;
+      }
+    }
+  }
+  return merged;
+}
+
 // Función para fusionar de forma no destructiva la base de datos local y la de la nube
-function mergeDatabases(localData, cloudData) {
+export function mergeDatabases(localData, cloudData, now = Date.now()) {
+  const safeLocal = localData && typeof localData === 'object' ? localData : {};
+  const deletedLinks = mergeTombstoneMaps(
+    safeLocal.deletedLinks,
+    cloudData && typeof cloudData === 'object' ? cloudData.deletedLinks : null,
+    now
+  );
+  const deletedCampaigns = mergeTombstoneMaps(
+    safeLocal.deletedCampaigns,
+    cloudData && typeof cloudData === 'object' ? cloudData.deletedCampaigns : null,
+    now
+  );
+
   if (!cloudData || typeof cloudData !== 'object') {
+    const localLinksFiltered = (Array.isArray(safeLocal.links) ? safeLocal.links : []).filter((l) => {
+      if (!l || !l.code) return false;
+      const delTs = deletedLinks[l.code];
+      if (!delTs) return true;
+      const itemTs = Number(l.updated_at || l.created_at || 0);
+      if (itemTs > delTs) {
+        delete deletedLinks[l.code];
+        return true;
+      }
+      return false;
+    });
+
+    const localCampaignsFiltered = (Array.isArray(safeLocal.campaigns) ? safeLocal.campaigns : []).filter((c) => {
+      if (!c || !c.id) return false;
+      const delTs = deletedCampaigns[c.id];
+      if (!delTs) return true;
+      const itemTs = Number(c.updated_at || c.created_at || 0);
+      if (itemTs > delTs) {
+        delete deletedCampaigns[c.id];
+        return true;
+      }
+      return false;
+    });
+
     return {
-      ...localData,
-      timestamp: Date.now()
+      links: localLinksFiltered,
+      campaigns: localCampaignsFiltered,
+      settings: safeLocal.settings || {},
+      deletedLinks,
+      deletedCampaigns,
+      timestamp: now
     };
   }
 
   const cloudLinks = Array.isArray(cloudData.links) ? cloudData.links : [];
-  const localLinks = Array.isArray(localData.links) ? localData.links : [];
+  const localLinks = Array.isArray(safeLocal.links) ? safeLocal.links : [];
 
   const mergedLinksMap = new Map();
 
@@ -43,69 +114,146 @@ function mergeDatabases(localData, cloudData) {
       const mergedVisits = Array.from(visitsMap.values()).sort((a, b) => b.timestamp - a.timestamp);
       const maxClicks = Math.max(mergedVisits.length, existing.clicks || 0, lLink.clicks || 0);
 
-      // Prevalecen los metadatos locales (URL original, configuración de redirección y campañas)
+      // Prevalecen los metadatos del registro más reciente (o local en caso de empate)
+      const cloudUpdatedAt = Number(existing.updated_at || existing.created_at || 0);
+      const localUpdatedAt = Number(lLink.updated_at || lLink.created_at || 0);
+      const baseRecord = localUpdatedAt >= cloudUpdatedAt
+        ? { ...existing, ...lLink }
+        : { ...lLink, ...existing };
+
       mergedLinksMap.set(lLink.code, {
-        ...existing,
-        ...lLink,
+        ...baseRecord,
         clicks: maxClicks,
         visits: mergedVisits
       });
     }
   }
 
+  // Aplicar tombstones de enlaces
+  for (const [code, link] of mergedLinksMap.entries()) {
+    const delTs = deletedLinks[code];
+    if (!delTs) continue;
+    const itemTs = Number(link.updated_at || link.created_at || 0);
+    if (itemTs > delTs) {
+      delete deletedLinks[code];
+    } else {
+      mergedLinksMap.delete(code);
+    }
+  }
+
   // 3. Fusionar campañas por ID único
   const cloudCampaigns = Array.isArray(cloudData.campaigns) ? cloudData.campaigns : [];
-  const localCampaigns = Array.isArray(localData.campaigns) ? localData.campaigns : [];
+  const localCampaigns = Array.isArray(safeLocal.campaigns) ? safeLocal.campaigns : [];
   const campaignsMap = new Map();
 
   for (const c of cloudCampaigns) {
     if (c && c.id) campaignsMap.set(c.id, c);
   }
   for (const c of localCampaigns) {
-    if (c && c.id) campaignsMap.set(c.id, c);
+    if (!c || !c.id) continue;
+    if (!campaignsMap.has(c.id)) {
+      campaignsMap.set(c.id, c);
+    } else {
+      const existing = campaignsMap.get(c.id);
+      const cloudTs = Number(existing.updated_at || existing.created_at || 0);
+      const localTs = Number(c.updated_at || c.created_at || 0);
+      campaignsMap.set(c.id, localTs >= cloudTs ? { ...existing, ...c } : { ...c, ...existing });
+    }
+  }
+
+  // Aplicar tombstones de campañas
+  for (const [id, camp] of campaignsMap.entries()) {
+    const delTs = deletedCampaigns[id];
+    if (!delTs) continue;
+    const itemTs = Number(camp.updated_at || camp.created_at || 0);
+    if (itemTs > delTs) {
+      delete deletedCampaigns[id];
+    } else {
+      campaignsMap.delete(id);
+    }
   }
 
   // 4. Fusionar ajustes
   const settings = {
     ...(cloudData.settings || {}),
-    ...(localData.settings || {})
+    ...(safeLocal.settings || {})
   };
 
   return {
     links: Array.from(mergedLinksMap.values()),
     campaigns: Array.from(campaignsMap.values()),
     settings,
-    timestamp: Date.now()
+    deletedLinks,
+    deletedCampaigns,
+    timestamp: now
   };
 }
 
 export default async function handler(req, res) {
-  // Habilitar CORS
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-backup-password');
+  res.setHeader('Cache-Control', 'no-store');
+
+  // CORS restrictivo al mismo origen o ALLOWED_ORIGIN
+  const corsAllowed = applyCors(req, res, {
+    methods: 'GET, POST, OPTIONS',
+    allowHeaders: 'Content-Type, x-backup-password',
+    allowCredentials: true
+  });
+
+  if (!corsAllowed) {
+    return res.status(403).json({ error: 'Origen no autorizado.' });
+  }
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  // 1. Validar variables de entorno críticas en Vercel
-  const token = process.env.GITHUB_TOKEN;
-  const repo = process.env.GITHUB_REPO;
+  // 1. Validar secreto y contraseña del servidor antes de operar
   const passwordEnv = process.env.BACKUP_PASSWORD;
-  const filePath = process.env.BACKUP_FILE_PATH || 'backup.json';
+  const sessionSecret = getSessionSecret();
 
-  if (!token || !repo || !passwordEnv) {
-    console.error('Faltan variables de entorno críticas: GITHUB_TOKEN, GITHUB_REPO o BACKUP_PASSWORD');
+  if (!passwordEnv || !sessionSecret) {
+    console.error('Falta BACKUP_PASSWORD en las variables de entorno.');
     return res.status(500).json({
-      error: 'Configuración incompleta en el servidor. Faltan variables de entorno en Vercel.'
+      error: 'Configuración de seguridad incompleta en el servidor.'
     });
   }
 
-  // 2. Validar contraseña de seguridad en las cabeceras
-  const requestPassword = req.headers['x-backup-password'];
-  if (!requestPassword || requestPassword !== passwordEnv) {
-    return res.status(401).json({ error: 'Contraseña de seguridad incorrecta. Acceso no autorizado.' });
+  // 2. Autenticación por cookie HttpOnly o cabecera x-backup-password en tiempo constante
+  const hasValidCookie = verifySessionCookie(req, sessionSecret);
+  if (!hasValidCookie) {
+    const requestPassword = req.headers['x-backup-password'];
+    if (typeof requestPassword !== 'string' || !requestPassword) {
+      return res.status(401).json({ error: 'Sesión no iniciada o expirada. Acceso no autorizado.' });
+    }
+
+    const ip = getClientIp(req);
+    const rate = checkRateLimit(ip);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      return res.status(429).json({
+        error: 'Demasiados intentos fallidos. Espera unos minutos antes de volver a intentarlo.'
+      });
+    }
+
+    if (!verifyPassword(requestPassword, passwordEnv)) {
+      recordAuthFailure(ip);
+      await waitMs(300);
+      return res.status(401).json({ error: 'Contraseña de seguridad incorrecta. Acceso no autorizado.' });
+    }
+
+    clearAuthFailures(ip);
+  }
+
+  // 3. Validar configuración de almacenamiento en GitHub solo tras autenticar
+  const token = process.env.GITHUB_TOKEN;
+  const repo = process.env.GITHUB_REPO;
+  const filePath = process.env.BACKUP_FILE_PATH || 'backup.json';
+
+  if (!token || !repo) {
+    console.error('Faltan variables de entorno críticas: GITHUB_TOKEN o GITHUB_REPO');
+    return res.status(500).json({
+      error: 'Configuración incompleta en el servidor. Faltan variables de entorno.'
+    });
   }
 
   const githubUrl = `https://api.github.com/repos/${repo}/contents/${filePath}`;
@@ -126,12 +274,13 @@ export default async function handler(req, res) {
       });
 
       if (response.status === 404) {
-        return res.status(404).json({ error: 'No se encontró ningún archivo de respaldo en el repositorio de GitHub.' });
+        return res.status(404).json({ error: 'No se encontró ningún archivo de respaldo en la nube.' });
       }
 
       if (!response.ok) {
         const errText = await response.text();
-        throw new Error(`Error de GitHub API (GET): ${response.status} - ${errText}`);
+        console.error(`Error de GitHub API (GET): ${response.status} - ${errText}`);
+        return res.status(502).json({ error: 'No se pudo consultar el archivo de respaldo en la nube.' });
       }
 
       const data = await response.json();
@@ -142,14 +291,14 @@ export default async function handler(req, res) {
       try {
         parsedData = JSON.parse(decodedContent);
       } catch (e) {
-        return res.status(500).json({ error: 'El archivo de respaldo en GitHub no tiene un formato JSON válido.' });
+        return res.status(500).json({ error: 'El archivo de respaldo en la nube no tiene un formato JSON válido.' });
       }
 
       return res.status(200).json(parsedData);
 
     } catch (error) {
       console.error('Error al restaurar:', error);
-      return res.status(500).json({ error: error.message || 'Error interno al consultar GitHub.' });
+      return res.status(500).json({ error: 'Error interno al consultar el respaldo en la nube.' });
     }
   }
 
@@ -181,7 +330,8 @@ export default async function handler(req, res) {
         }
       } else if (getResponse.status !== 404) {
         const errText = await getResponse.text();
-        throw new Error(`Error al verificar existencia del archivo en GitHub: ${getResponse.status} - ${errText}`);
+        console.error(`Error al verificar existencia del archivo en GitHub: ${getResponse.status} - ${errText}`);
+        return res.status(502).json({ error: 'No se pudo consultar el respaldo previo en la nube.' });
       }
 
       // B. Fusión inteligente bidireccional (Smart Merge)
@@ -211,17 +361,18 @@ export default async function handler(req, res) {
 
       if (!putResponse.ok) {
         const errText = await putResponse.text();
-        throw new Error(`Error de GitHub API (PUT): ${putResponse.status} - ${errText}`);
+        console.error(`Error de GitHub API (PUT): ${putResponse.status} - ${errText}`);
+        return res.status(502).json({ error: 'No se pudo guardar el respaldo en la nube.' });
       }
 
       return res.status(200).json({
-        message: 'Base de datos sincronizada y fusionada correctamente en GitHub.',
+        message: 'Base de datos sincronizada y fusionada correctamente en la nube.',
         data: mergedData
       });
 
     } catch (error) {
       console.error('Error al sincronizar y respaldar:', error);
-      return res.status(500).json({ error: error.message || 'Error interno al escribir en GitHub.' });
+      return res.status(500).json({ error: 'Error interno al sincronizar el respaldo en la nube.' });
     }
   }
 

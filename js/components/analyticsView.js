@@ -181,13 +181,6 @@ export function renderAnalyticsView(container) {
   let periodOffset = 0; // 0 = actual, -1 = anterior, etc.
   let allLinks = [];
 
-  // --- Lógica del canal BroadcastChannel ---
-  const channel = new BroadcastChannel('goo_short_realtime');
-  channel.onmessage = () => {
-    // Si hay clics o cambios en otras pestañas, recargar datos y redibujar
-    fetchDataAndDraw();
-  };
-
   // --- Asegurar carga de Google Charts Loader ---
   if (window.google && window.google.charts) {
     // Inicializar Google Charts paquetes
@@ -208,8 +201,15 @@ export function renderAnalyticsView(container) {
         </p>
       </div>
     `;
-    return;
+    return null;
   }
+
+  // --- Lógica del canal BroadcastChannel unificado ---
+  const channel = new BroadcastChannel('goo_short_realtime');
+  channel.onmessage = () => {
+    // Si hay clics, cambios, sincronización o importaciones en otras pestañas, recargar y redibujar
+    fetchDataAndDraw();
+  };
 
   // --- Controladores de eventos del Selector Temporal ---
   btnPeriodWeek.addEventListener('click', () => {
@@ -250,13 +250,6 @@ export function renderAnalyticsView(container) {
   window.addEventListener('theme-changed', handleThemeChange);
   window.addEventListener('cloud-analytics-synced', handleCloudSync);
   window.addEventListener('database-synced', handleCloudSync);
-
-  const realtimeChannel = new BroadcastChannel('goo_short_realtime');
-  realtimeChannel.onmessage = (event) => {
-    if (event.data && event.data.type === 'DATABASE_SYNCED') {
-      fetchDataAndDraw();
-    }
-  };
 
   // --- Carga de Datos y Redibujado de Gráficos ---
 
@@ -312,8 +305,8 @@ export function renderAnalyticsView(container) {
     if (!document.getElementById('chart-trend')) return;
 
     // 1. Calcular rango de fechas y controlar disponibilidad de navegación futura
-    const { start, end } = getPeriodRange();
-    const { start: nextStart } = getPeriodRange(periodOffset + 1);
+    const { start, end } = getPeriodRange(currentPeriod, periodOffset);
+    const { start: nextStart } = getPeriodRange(currentPeriod, periodOffset + 1);
     btnNextPeriod.disabled = nextStart.getTime() > Date.now();
 
     // Actualizar visor de rango de fechas en el header
@@ -345,7 +338,7 @@ export function renderAnalyticsView(container) {
     const totalClicksInPeriod = periodVisits.length;
 
     // Calcular el rango del periodo anterior equivalente para la comparación del badge
-    const { start: startPast, end: endPast } = getPeriodRange(periodOffset - 1);
+    const { start: startPast, end: endPast } = getPeriodRange(currentPeriod, periodOffset - 1);
 
     const pastPeriodVisits = totalVisits.filter(v => v.timestamp >= startPast.getTime() && v.timestamp <= endPast.getTime());
     const totalClicksInPastPeriod = pastPeriodVisits.length;
@@ -563,47 +556,33 @@ export function renderAnalyticsView(container) {
     chart.draw(dataTable, pieOptions);
   }
 
-  // --- Lógica del Rango del Período ---
+  // --- Desmontaje del Componente (Limpieza determinista de listeners) ---
+  return () => {
+    window.removeEventListener('resize', handleResize);
+    window.removeEventListener('theme-changed', handleThemeChange);
+    window.removeEventListener('cloud-analytics-synced', handleCloudSync);
+    window.removeEventListener('database-synced', handleCloudSync);
+    channel.close();
+  };
+}
 
-  function getPeriodRange(offset = periodOffset) {
-    const start = new Date();
-    const end = new Date();
-    
-    if (currentPeriod === 'semana') {
-      // Obtener el Lunes de la semana seleccionada
-      const day = start.getDay();
-      const diff = start.getDate() - day + (day === 0 ? -6 : 1) + (offset * 7);
-      
-      start.setDate(diff);
-      start.setHours(0, 0, 0, 0);
-      
-      end.setDate(start.getDate() + 6);
-      end.setHours(23, 59, 59, 999);
-    } else {
-      // Obtener el inicio y fin del mes seleccionado
-      start.setMonth(start.getMonth() + offset);
-      start.setDate(1);
-      start.setHours(0, 0, 0, 0);
-      
-      end.setMonth(start.getMonth() + 1);
-      end.setDate(0); // Último día del mes anterior
-      end.setHours(23, 59, 59, 999);
-    }
+// --- Lógica del Rango del Período (construcción segura ante cruces de mes y días 31) ---
+export function getPeriodRange(period = 'semana', offset = 0, referenceDate = new Date()) {
+  const refYear = referenceDate.getFullYear();
+  const refMonth = referenceDate.getMonth();
+  const refDate = referenceDate.getDate();
+
+  if (period === 'semana') {
+    const day = referenceDate.getDay();
+    const mondayDiff = refDate - day + (day === 0 ? -6 : 1) + (offset * 7);
+    const start = new Date(refYear, refMonth, mondayDiff, 0, 0, 0, 0);
+    const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6, 23, 59, 59, 999);
     return { start, end };
   }
 
-  // --- Desmontaje del Componente (Limpieza de listeners) ---
-  // Reemplazamos la navegación para limpiar eventos y evitar acumulaciones
-  const observer = new MutationObserver(() => {
-    if (!document.getElementById('chart-trend')) {
-      // La pestaña se desmontó, remover los event listeners globales
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('theme-changed', handleThemeChange);
-      channel.close();
-      observer.disconnect();
-    }
-  });
-  observer.observe(container, { childList: true });
+  const start = new Date(refYear, refMonth + offset, 1, 0, 0, 0, 0);
+  const end = new Date(start.getFullYear(), start.getMonth() + 1, 0, 23, 59, 59, 999);
+  return { start, end };
 }
 
 // Dibuja un badge de comparación de métricas vs periodo pasado
@@ -643,17 +622,4 @@ function renderBadge(element, actual, past) {
     <span class="material-symbols-outlined">${trendIcon}</span>
     <span>${trendText}</span>
   `;
-}
-
-// Escapar caracteres HTML para XSS
-function escapeHTML(str) {
-  return str.replace(/[&<>'"]/g, 
-    tag => ({
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      "'": '&#39;',
-      '"': '&quot;'
-    }[tag] || tag)
-  );
 }

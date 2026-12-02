@@ -7,8 +7,5 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js"
-  },
-  "devDependencies": {
-    "serve": "^14.2.3"
   }
 }

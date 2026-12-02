@@ -1,6 +1,17 @@
 import { saveLink, getLink, getAllCampaigns } from '../db.js';
-import { setupMarkdownToolbar, escapeHTML } from '../utils/markdown.js';
+import { setupMarkdownToolbar, escapeHTML, isValidHttpUrl } from '../utils/markdown.js';
 import { syncWithCloud } from './settingsView.js';
+
+const RESERVED_ALIASES = new Set([
+  'gestion',
+  'analiticas',
+  'campanas',
+  'ajustes',
+  'api',
+  'index',
+  'sw',
+  'manifest'
+]);
 
 export function renderGenerationView(container) {
   container.innerHTML = `
@@ -240,19 +251,15 @@ export function renderGenerationView(container) {
     const useCustomAlias = enableAliasCheckbox.checked;
     const customAlias = customAliasInput.value.trim();
 
-    // 1. Validar URL
+    // 1. Validar URL (solo http: / https:)
     if (!longUrl) {
       urlFieldContainer.classList.add('error');
       urlError.textContent = 'Por favor, introduce un enlace largo.';
       isValid = false;
-    } else {
-      try {
-        new URL(longUrl); // Validador de URL nativo del navegador
-      } catch (err) {
-        urlFieldContainer.classList.add('error');
-        urlError.textContent = 'El formato del enlace no es válido. Asegúrate de incluir http:// o https://';
-        isValid = false;
-      }
+    } else if (!isValidHttpUrl(longUrl)) {
+      urlFieldContainer.classList.add('error');
+      urlError.textContent = 'El formato del enlace no es válido. Debe comenzar con http:// o https://';
+      isValid = false;
     }
 
     // 2. Validar Alias si está habilitado
@@ -264,6 +271,10 @@ export function renderGenerationView(container) {
       } else if (!/^[a-zA-Z0-9_-]+$/.test(customAlias)) {
         aliasFieldContainer.classList.add('error');
         aliasError.textContent = 'El alias solo puede contener letras, números, guiones (-) y guiones bajos (_).';
+        isValid = false;
+      } else if (RESERVED_ALIASES.has(customAlias.toLowerCase())) {
+        aliasFieldContainer.classList.add('error');
+        aliasError.textContent = 'Este alias está reservado por el sistema. Elige otro diferente.';
         isValid = false;
       } else {
         // Validar si ya existe el alias en DB
@@ -308,11 +319,13 @@ export function renderGenerationView(container) {
       }
 
       // Guardar el objeto en IndexedDB
+      const now = Date.now();
       const linkObj = {
         code: code,
         original_url: longUrl,
         clicks: 0,
-        created_at: Date.now(),
+        created_at: now,
+        updated_at: now,
         campaigns: selectedCampaigns, // Guardar las campañas asociadas
         ...(useCustomRedirect ? {
           redirect_msg: redirectMsg,
@@ -333,12 +346,9 @@ export function renderGenerationView(container) {
       }
 
       // Sincronización automática inmediata con la nube en segundo plano
-      const savedPassword = localStorage.getItem('cloud_backup_password');
-      if (savedPassword) {
-        syncWithCloud(savedPassword, true)
-          .then(() => console.log('Enlace sincronizado con la nube exitosamente.'))
-          .catch((err) => console.warn('Sync en segundo plano diferido:', err.message));
-      }
+      syncWithCloud(true)
+        .then(() => console.log('Enlace sincronizado con la nube exitosamente.'))
+        .catch((err) => console.warn('Sync en segundo plano diferido:', err.message));
 
       // Mostrar resultados
       const shortUrl = `${window.location.origin}/${code}`;
@@ -525,14 +535,19 @@ export function renderGenerationView(container) {
     campaignsDropdown.classList.toggle('show');
   });
 
-  document.addEventListener('click', (e) => {
+  const handleDocumentClick = (e) => {
     if (!campaignsTrigger.contains(e.target) && !campaignsDropdown.contains(e.target)) {
       campaignsTrigger.classList.remove('active');
       campaignsDropdown.classList.remove('show');
     }
-  });
+  };
+  document.addEventListener('click', handleDocumentClick);
 
   initCampaignsSelector();
+
+  return () => {
+    document.removeEventListener('click', handleDocumentClick);
+  };
 }
 
 // Función helper para descargar el QR convirtiéndolo a blob local y agregando texto legible debajo
@@ -616,10 +631,8 @@ function generateRandomCode(length = 5) {
 
 async function getUniqueCode() {
   let code = generateRandomCode();
-  let exists = await getLink(code);
-  while (exists) {
+  while (RESERVED_ALIASES.has(code.toLowerCase()) || await getLink(code)) {
     code = generateRandomCode();
-    exists = await getLink(code);
   }
   return code;
 }
